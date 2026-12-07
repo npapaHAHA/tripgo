@@ -11,6 +11,7 @@ import (
 )
 
 type Config struct {
+	Messaging       MessagingConfig
 	HTTP            HTTPConfig
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
@@ -64,7 +65,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	messaging, err := loadMessaging()
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
+		Messaging:       messaging,
 		HTTP:            httpConfig,
 		Database:        databaseConfig,
 		Positions:       positionConfig,

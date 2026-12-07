@@ -18,6 +18,8 @@ const (
 
 func validEnv() map[string]string {
 	return map[string]string{
+		"POSITION_STREAM_BUFFER_SIZE": "16",
+		"GRPC_ADDR":                   ":9091", "PUSH_GRPC_ADDR": "localhost:9095", "BROKER_BROKERS": "localhost:19092", "TRIP_EVENTS_TOPIC": "trip.events.v1", "TRIP_COMMANDS_TOPIC": "trip.commands.v1", "TRIP_COMMANDS_DLQ_TOPIC": "trip.commands.v1.dlq", "CONSUMER_GROUP": "trip-service", "BROKER_REQUEST_TIMEOUT": "3s", "CONSUMER_WORKERS": "4",
 		"HTTP_ADDR":                   ":8080",
 		"HTTP_READ_TIMEOUT":           "10s",
 		"HTTP_READ_HEADER_TIMEOUT":    "5s",

@@ -1,5 +1,50 @@
 # Trip Service
 
+## gRPC и сообщения
+
+Профиль четвёртой лабы поднимает PostgreSQL, Push Service, Redpanda и телеметрию. Адреса берутся из `.env`. Команда `tripgoctl connect` показывает адреса окружения.
+
+HTTP и gRPC вызывают одни сценарии. В gRPC доступны `CreateTrip`, `GetTrip`, `FinishTrip`, `AddPosition`, `ListPositions` и подписка `WatchTripPositions`. При подписке приходят новые координаты. После завершения поездки поток закрывается. У каждого клиента свой буфер, медленный клиент отключается при переполнении.
+
+| Ошибка | Код gRPC |
+|---|---|
+| Невалидные данные | `INVALID_ARGUMENT` |
+| Поездки нет | `NOT_FOUND` |
+| Поездка завершена | `FAILED_PRECONDITION` |
+| Водитель занят | `ALREADY_EXISTS` |
+| Внутренняя ошибка | `INTERNAL` |
+
+```bash
+tripgoctl environment start
+tripgoctl connect
+# Укажи адреса окружения в .env
+make migrate
+make run
+grpcurl -plaintext localhost:9091 list
+```
+
+Push Service вызывается по gRPC через одно переиспользуемое соединение. Таймаут задаёт `PUSH_REQUEST_TIMEOUT`. Исходящий вызов пишет gRPC-код в лог и метрику. Старый HTTP-клиент сохранён для сравнения, в сборке приложения выбран gRPC.
+
+| Топик | Ключ | Содержимое |
+|---|---|---|
+| `trip.events.v1` | `trip_id` | Завершение поездки |
+| `trip.commands.v1` | `driver_id` | Команда создания поездки |
+| `trip.commands.v1.dlq` | Исходный ключ | Необработанная команда |
+
+Событие публикуется после успешного завершения поездки. В заголовках есть `event_type`, `event_id`, `content-type`. Идентификатор события совпадает с полем в JSON. Если брокер недоступен, поездка остаётся завершённой, клиент получает успешный ответ. Событие может потеряться между commit в БД и публикацией или при ошибке брокера. Повторной отправки и outbox в этой лабе нет.
+
+Consumer вручную коммитит оффсет после обработки. Разные партиции обрабатываются независимо, внутри партиции сохраняется порядок. Перед созданием поездки проверяется `command_id`. Транзакционная блокировка по этому ID защищает от одновременных дублей. Поездка и запись в `processed_commands` сохраняются в одной транзакции. При повторе возвращается `duplicate`.
+
+Если обработка завершилась ошибкой, исходное сообщение отправляется в DLQ. К нему добавляются `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`. Только после успешной отправки коммитится оффсет. При недоступной DLQ оффсет остаётся прежним.
+
+Контекст трассировки передаётся через gRPC metadata и Kafka headers в формате W3C TraceContext. В Jaeger можно проследить публикацию, обработку команды и запросы в базу. Метрики четвёртой лабы — `rpc.server.duration`, `rpc.client.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
+
+Новые настройки находятся в `.env.example`. `GRPC_ADDR` задаёт адрес сервера, `PUSH_GRPC_ADDR` — Push Service, `BROKER_BROKERS` — брокер. Топики задают `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC`, группу — `CONSUMER_GROUP`. `BROKER_REQUEST_TIMEOUT` ограничивает обработку сообщения и публикацию, `CONSUMER_WORKERS` — параллелизм партиций, `POSITION_STREAM_BUFFER_SIZE` — буфер подписчика.
+
+Скриншот сообщения с ошибкой находится в [docs/screenshots/lab04-dlq.png](docs/screenshots/lab04-dlq.png).
+
+Для генерации нужен `protoc`. Версии Go-плагинов закреплены в `go.mod`, `make generate` собирает их в `bin/` и обновляет protobuf и моки. `make test-integration` проверяет создание поездки командой через настоящий брокер, повторную доставку и DLQ.
+
 Сервис создаёт и завершает поездки, принимает координаты и возвращает весь маршрут. Если водитель давно не присылал координаты, сервис запрашивает их через Push Service. Контракт HTTP API находится в `contracts/openapi/trip-service.openapi.yaml`.
 
 ## Что нужно для запуска
@@ -21,7 +66,7 @@ make migrate
 make run
 ```
 
-Профиль из `environment.toml` поднимает PostgreSQL, Push Service и телеметрию. `tripgoctl connect` записывает их адреса в `.env`. Makefile загружает `.env.example` и применяет значения из `.env` поверх него.
+Профиль из `environment.toml` поднимает PostgreSQL, Push Service и телеметрию. Адреса из вывода `tripgoctl connect` нужно указать в `.env`. Makefile загружает `.env.example` и применяет значения из `.env` поверх него.
 
 Для запросов из второго терминала загрузи настройки и используй адрес из `HTTP_ADDR`:
 
@@ -199,7 +244,7 @@ make lint
 `make lint` при первом запуске устанавливает закреплённую версию `golangci-lint` в `bin/`. В конфиг включены линтеры курса и правила зависимостей слоёв. Форматирование выполняет `make fmt`.
 
 ```bash
-make generate        # OpenAPI и моки
+make generate        # OpenAPI, protobuf и моки
 make migrate         # применить миграции
 make migrate-down    # откатить последнюю миграцию
 make migrate-status  # состояние миграций

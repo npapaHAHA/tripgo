@@ -1,0 +1,137 @@
+package kafka
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/trace"
+)
+
+type Config struct {
+	Brokers                        []string
+	Group, CommandsTopic, DLQTopic string
+	Timeout                        time.Duration
+	Workers                        int
+}
+type handler interface {
+	Handle(context.Context, []byte, []byte) (string, error)
+}
+type metrics interface {
+	CommandConsumed(context.Context, string)
+	ConsumerLag(int64)
+}
+type Client struct {
+	producer, consumer *kgo.Client
+	cfg                Config
+	handler            handler
+	metrics            metrics
+	logger             *slog.Logger
+	tracer             trace.Tracer
+	cancel             context.CancelFunc
+	stopWork           context.CancelFunc
+	workCtx            context.Context
+	done               chan struct{}
+	lagMu              sync.Mutex
+	lag                map[int32]int64
+}
+
+func New(cfg Config, handler handler, metrics metrics, logger *slog.Logger, tracer trace.Tracer) (*Client, error) {
+	producer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.DisableIdempotentWrite(), kgo.RecordRetries(0), kgo.ProduceRequestTimeout(cfg.Timeout))
+	if err != nil {
+		return nil, err
+	}
+	consumer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.ConsumerGroup(cfg.Group), kgo.ConsumeTopics(cfg.CommandsTopic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll())
+	if err != nil {
+		producer.Close()
+		return nil, err
+	}
+	return &Client{producer: producer, consumer: consumer, cfg: cfg, handler: handler, metrics: metrics, logger: logger, tracer: tracer, done: make(chan struct{}), lag: make(map[int32]int64)}, nil
+}
+
+func (c *Client) Send(ctx context.Context, r *kgo.Record) error {
+	return c.producer.ProduceSync(ctx, r).FirstErr()
+}
+
+func (c *Client) Start(ctx context.Context) {
+	ctx, c.cancel = context.WithCancel(ctx)
+	c.workCtx, c.stopWork = context.WithCancel(context.WithoutCancel(ctx))
+	go c.run(ctx)
+}
+
+func (c *Client) run(ctx context.Context) {
+	defer close(c.done)
+	for ctx.Err() == nil {
+		fetches := c.consumer.PollRecords(ctx, 100)
+		for _, err := range fetches.Errors() {
+			if ctx.Err() == nil {
+				c.logger.ErrorContext(ctx, "fetch commands failed", "error", err.Err)
+			}
+		}
+		var wg sync.WaitGroup
+		limit := make(chan struct{}, c.cfg.Workers)
+		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			if len(p.Records) == 0 {
+				return
+			}
+			limit <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-limit }()
+				for _, r := range p.Records {
+					if ctx.Err() != nil {
+						break
+					}
+					c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset))
+					processCtx, cancel := context.WithTimeout(c.workCtx, c.cfg.Timeout)
+					err := NewProcessor(c.handler, c, c.consumer, c.metrics, c.logger, c.tracer, c.cfg.DLQTopic, time.Now).Process(processCtx, r)
+					cancel()
+					if err == nil {
+						c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset-1))
+					}
+					if err != nil {
+						c.logger.ErrorContext(ctx, "process command failed", "error", err)
+						c.consumer.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}}})
+						break
+					}
+				}
+			}()
+		})
+		wg.Wait()
+		c.consumer.AllowRebalance()
+	}
+}
+
+func (c *Client) Shutdown(ctx context.Context) error {
+	defer c.producer.Close()
+	if c.cancel != nil {
+		c.cancel()
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			c.stopWork()
+			<-c.done
+			c.consumer.Close()
+			return ctx.Err()
+		}
+	}
+	c.consumer.Close()
+	if c.stopWork != nil {
+		c.stopWork()
+	}
+	return nil
+}
+
+func (c *Client) setLag(partition int32, lag int64) {
+	c.lagMu.Lock()
+	defer c.lagMu.Unlock()
+	c.lag[partition] = lag
+	var total int64
+	for _, v := range c.lag {
+		total += v
+	}
+	c.metrics.ConsumerLag(total)
+}

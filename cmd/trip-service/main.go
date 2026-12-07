@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"google.golang.org/grpc"
+
 	"github.com/npapaHAHA/tripgo/internal/config"
 	"github.com/npapaHAHA/tripgo/internal/container"
 	"github.com/npapaHAHA/tripgo/internal/infra/telemetry"
@@ -50,13 +52,19 @@ func run(cfg config.Config, logger *slog.Logger) (resultErr error) {
 	if err != nil {
 		return fmt.Errorf("listen HTTP: %w", err)
 	}
+	grpcListener, err := net.Listen("tcp", cfg.Messaging.GRPCAddr)
+	if err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("listen gRPC: %w", err)
+	}
 	app.StartWorkers(context.Background())
-	serverErr := make(chan error, 1)
+	serverErr := make(chan error, 2)
 	go func() { serverErr <- app.Server.Serve(listener) }()
+	go func() { serverErr <- app.GRPC.Serve(grpcListener) }()
 	logger.Info("HTTP server started", "address", listener.Addr().String())
 	select {
 	case err := <-serverErr:
-		if !errors.Is(err, http.ErrServerClosed) {
+		if !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, grpc.ErrServerStopped) {
 			return fmt.Errorf("serve HTTP: %w", err)
 		}
 	case <-ctx.Done():
