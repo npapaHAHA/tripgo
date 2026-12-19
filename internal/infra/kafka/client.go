@@ -72,6 +72,7 @@ func (c *Client) Start(ctx context.Context) {
 
 func (c *Client) run(ctx context.Context) {
 	defer close(c.done)
+	processor := NewProcessor(c.handler, c, c.consumer, c.metrics, c.logger, c.tracer, c.cfg, time.Now)
 	for ctx.Err() == nil {
 		fetches := c.consumer.PollRecords(ctx, 100)
 		for _, err := range fetches.Errors() {
@@ -80,34 +81,38 @@ func (c *Client) run(ctx context.Context) {
 			}
 		}
 		var wg sync.WaitGroup
+		failed := make(chan *kgo.Record, fetches.NumRecords())
 		limit := make(chan struct{}, c.cfg.Workers)
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 			if len(p.Records) == 0 {
 				return
 			}
 			limit <- struct{}{}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer func() { <-limit }()
 				for _, r := range p.Records {
 					if ctx.Err() != nil {
 						break
 					}
 					c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset))
-					err := NewProcessor(c.handler, c, c.consumer, c.metrics, c.logger, c.tracer, c.cfg, time.Now).Process(c.workCtx, r)
-					if err == nil {
-						c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset-1))
-					}
+					err := processor.Process(c.workCtx, r)
 					if err != nil {
 						c.logger.ErrorContext(ctx, "process command failed", "error", err)
-						c.consumer.SetOffsets(map[string]map[int32]kgo.EpochOffset{r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}}})
+						failed <- r
 						break
 					}
+					c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset-1))
 				}
-			}()
+			})
 		})
 		wg.Wait()
+		close(failed)
+		// SetOffsets must not run while another partition is committing.
+		for r := range failed {
+			c.consumer.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+				r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}},
+			})
+		}
 		c.consumer.AllowRebalance()
 	}
 }

@@ -26,6 +26,7 @@ func TestProcess(t *testing.T) {
 	record := &kgo.Record{Topic: "commands", Partition: 2, Offset: 5, Key: []byte("driver"), Value: []byte("broken")}
 	dlq := &kgo.Record{Topic: dlqTopic, Key: record.Key, Value: record.Value, Headers: []kgo.RecordHeader{{Key: "dlq.reason", Value: []byte("processing_failed")}, {Key: "dlq.error", Value: []byte(bad.Error())}, {Key: "dlq.original_topic", Value: []byte("commands")}, {Key: "dlq.original_partition", Value: []byte("2")}, {Key: "dlq.original_offset", Value: []byte("5")}, {Key: "dlq.occurred_at", Value: []byte(at.Format(time.RFC3339Nano))}}}
 
+	cfg := kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracer := noop.NewTracerProvider().Tracer("test")
 	tests := []struct {
@@ -35,28 +36,47 @@ func TestProcess(t *testing.T) {
 	}{
 		{name: "success", setup: func(ctrl *gomock.Controller) *kafka.Processor {
 			h, w, c, m := NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl)
-			gomock.InOrder(h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("ok", nil), c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil), m.EXPECT().CommandConsumed(gomock.Any(), "ok"))
-			return kafka.NewProcessor(h, w, c, m, logger, tracer, kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
+			gomock.InOrder(
+				h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("ok", nil),
+				c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil),
+				m.EXPECT().CommandConsumed(gomock.Any(), "ok"),
+			)
+			return kafka.NewProcessor(h, w, c, m, logger, tracer, cfg, func() time.Time { return at })
 		}},
 		{name: "duplicate", setup: func(ctrl *gomock.Controller) *kafka.Processor {
 			h, w, c, m := NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl)
-			gomock.InOrder(h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("duplicate", nil), c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil), m.EXPECT().CommandConsumed(gomock.Any(), "duplicate"))
-			return kafka.NewProcessor(h, w, c, m, logger, tracer, kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
+			gomock.InOrder(
+				h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("duplicate", nil),
+				c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil),
+				m.EXPECT().CommandConsumed(gomock.Any(), "duplicate"),
+			)
+			return kafka.NewProcessor(h, w, c, m, logger, tracer, cfg, func() time.Time { return at })
 		}},
 		{name: "DLQ before commit", setup: func(ctrl *gomock.Controller) *kafka.Processor {
 			h, w, c, m := NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl)
-			gomock.InOrder(h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("", bad), w.EXPECT().Send(gomock.Any(), dlq).Return(nil), c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil), m.EXPECT().CommandConsumed(gomock.Any(), dlqTopic))
-			return kafka.NewProcessor(h, w, c, m, logger, tracer, kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
+			gomock.InOrder(
+				h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("", bad),
+				w.EXPECT().Send(gomock.Any(), dlq).Return(nil),
+				c.EXPECT().CommitRecords(gomock.Any(), record).Return(nil),
+				m.EXPECT().CommandConsumed(gomock.Any(), dlqTopic),
+			)
+			return kafka.NewProcessor(h, w, c, m, logger, tracer, cfg, func() time.Time { return at })
 		}},
 		{name: "DLQ failure does not commit", wantErr: unavailable, setup: func(ctrl *gomock.Controller) *kafka.Processor {
 			h, w, c, m := NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl)
-			gomock.InOrder(h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("", bad), w.EXPECT().Send(gomock.Any(), dlq).Return(unavailable))
-			return kafka.NewProcessor(h, w, c, m, logger, tracer, kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
+			gomock.InOrder(
+				h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("", bad),
+				w.EXPECT().Send(gomock.Any(), dlq).Return(unavailable),
+			)
+			return kafka.NewProcessor(h, w, c, m, logger, tracer, cfg, func() time.Time { return at })
 		}},
 		{name: "commit failure", wantErr: unavailable, setup: func(ctrl *gomock.Controller) *kafka.Processor {
 			h, w, c, m := NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl)
-			gomock.InOrder(h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("ok", nil), c.EXPECT().CommitRecords(gomock.Any(), record).Return(unavailable))
-			return kafka.NewProcessor(h, w, c, m, logger, tracer, kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
+			gomock.InOrder(
+				h.EXPECT().Handle(gomock.Any(), record.Key, record.Value).Return("ok", nil),
+				c.EXPECT().CommitRecords(gomock.Any(), record).Return(unavailable),
+			)
+			return kafka.NewProcessor(h, w, c, m, logger, tracer, cfg, func() time.Time { return at })
 		}},
 	}
 	for _, tt := range tests {
@@ -83,4 +103,16 @@ func TestDatabaseTimeoutStillSendsDLQ(t *testing.T) {
 		processor := kafka.NewProcessor(handler, writer, commit, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), noop.NewTracerProvider().Tracer("test"), kafka.Config{DLQTopic: dlqTopic, QueryTimeout: time.Second, Timeout: time.Second}, func() time.Time { return at })
 		require.NoError(t, processor.Process(context.Background(), record))
 	})
+}
+
+func TestCanceledBeforeProcessing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ctrl := gomock.NewController(t)
+	processor := kafka.NewProcessor(
+		NewMockcommandHandler(ctrl), NewMockwriter(ctrl), NewMockcommitter(ctrl), NewMockconsumeMetrics(ctrl),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), noop.NewTracerProvider().Tracer("test"),
+		kafka.Config{QueryTimeout: time.Second, Timeout: time.Second}, time.Now,
+	)
+	require.ErrorIs(t, processor.Process(ctx, &kgo.Record{}), context.Canceled)
 }
