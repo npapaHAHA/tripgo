@@ -39,6 +39,9 @@ func NewProcessor(h commandHandler, w writer, c committer, m consumeMetrics, l *
 }
 
 func (c *Processor) Process(ctx context.Context, r *kgo.Record) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx = propagation.TraceContext{}.Extract(ctx, headers{r})
 	ctx, span := c.tracer.Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attribute.String("messaging.destination.name", r.Topic)))
 	defer span.End()
@@ -63,8 +66,8 @@ func (c *Processor) Process(ctx context.Context, r *kgo.Record) error {
 		publishCtx, cancelPublish := context.WithTimeout(ctx, c.cfg.Timeout)
 		publishErr := c.writer.Send(publishCtx, copyRecord)
 		cancelPublish()
-		if err := publishErr; err != nil {
-			return fmt.Errorf("publish DLQ: %w", err)
+		if publishErr != nil {
+			return fmt.Errorf("publish DLQ: %w", publishErr)
 		}
 		result = "dlq"
 	}

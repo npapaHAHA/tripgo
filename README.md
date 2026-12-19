@@ -37,9 +37,9 @@ Consumer вручную коммитит оффсет после обработ�
 
 Если обработка завершилась ошибкой, исходное сообщение отправляется в DLQ. К нему добавляются `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`. Только после успешной отправки коммитится оффсет. При недоступной DLQ оффсет остаётся прежним.
 
-Контекст трассировки передаётся через gRPC metadata и Kafka headers в формате W3C TraceContext. В Jaeger можно проследить публикацию, обработку команды и запросы в базу. Метрики четвёртой лабы — `rpc.server.duration`, `rpc.client.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
+Контекст трассировки передаётся через gRPC metadata и Kafka headers в формате W3C TraceContext. В Jaeger можно проследить публикацию, обработку команды и запросы в базу. Метрики четвёртой лабы — `rpc.server.duration`, `rpc.client.duration`, `messaging.publish.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
 
-Новые настройки находятся в `.env.example`. `GRPC_ADDR` задаёт адрес сервера, `PUSH_GRPC_ADDR` — Push Service, `BROKER_BROKERS` — брокер. Топики задают `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC`, группу — `CONSUMER_GROUP`. `BROKER_REQUEST_TIMEOUT` ограничивает обработку сообщения и публикацию, `CONSUMER_WORKERS` — параллелизм партиций, `POSITION_STREAM_BUFFER_SIZE` — буфер подписчика.
+Новые настройки находятся в `.env.example`. `GRPC_ADDR` задаёт адрес сервера, `PUSH_GRPC_ADDR` — Push Service, `BROKER_BROKERS` — брокер. Топики задают `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC`, группу — `CONSUMER_GROUP`. `DATABASE_QUERY_TIMEOUT` ограничивает работу с БД, `BROKER_REQUEST_TIMEOUT` задаёт отдельный таймаут для публикации и коммита оффсета, `CONSUMER_WORKERS` — параллелизм партиций, `POSITION_STREAM_BUFFER_SIZE` — буфер подписчика.
 
 Скриншот сообщения с ошибкой находится в [docs/screenshots/lab04-dlq.png](docs/screenshots/lab04-dlq.png).
 
