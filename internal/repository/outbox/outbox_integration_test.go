@@ -35,12 +35,31 @@ import (
 	"github.com/npapaHAHA/tripgo/internal/worker/outbox"
 )
 
+type offlineBroker struct{}
+
+func (offlineBroker) Send(context.Context, event.Outbox) error { return context.DeadlineExceeded }
+
 func TestOutboxTransactionAndParallelPublishers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	config, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	require.NoError(t, err)
+	// Both workers must see the same test queue, never the application's pending events.
+	schema := "outbox_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	config.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	require.NoError(t, err)
 	defer pool.Close()
+	_, err = pool.Exec(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, err := pool.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	}()
+	_, err = pool.Exec(ctx, "CREATE TABLE "+schema+".outbox_events (LIKE public.outbox_events INCLUDING ALL)")
+	require.NoError(t, err)
 	tel, err := telemetry.New(ctx, trace.NewTracerProvider(), metric.NewMeterProvider())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, tel.Shutdown(context.WithoutCancel(ctx))) }()
@@ -55,9 +74,7 @@ func TestOutboxTransactionAndParallelPublishers(t *testing.T) {
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		_, err := pool.Exec(cleanup, "DELETE FROM outbox_events WHERE id=$1 OR aggregate_id=$2", id, created.ID)
-		require.NoError(t, err)
-		_, err = pool.Exec(cleanup, "DELETE FROM trips WHERE id=$1", created.ID)
+		_, err := pool.Exec(cleanup, "DELETE FROM trips WHERE id=$1", created.ID)
 		require.NoError(t, err)
 	}()
 	// Force the insert to fail after the trip update, then check the rollback.
@@ -108,6 +125,22 @@ func TestOutboxTransactionAndParallelPublishers(t *testing.T) {
 	defer func() { require.NoError(t, client.Shutdown(context.WithoutCancel(ctx))) }()
 	sender := kafka.NewOutboxPublisher(client, topic, tel.Tracer)
 	cfg := outbox.Config{Interval: time.Second, QueryTimeout: 3 * time.Second, PublishTimeout: 3 * time.Second, BatchSize: 10}
+	// A failed delivery stays pending. Move the retry time forward without sleeping.
+	backoff := resilience.NewRetry(resilience.RetryConfig{Initial: time.Hour, Max: time.Hour, Multiplier: 2}, tel)
+	offline := outbox.New(cfg, events, tx, offlineBroker{}, backoff, tel, logger, func() time.Time { return now })
+	require.NoError(t, offline.ProcessBatch(ctx))
+	var attempts int
+	var lastError string
+	var next time.Time
+	require.NoError(t, pool.QueryRow(ctx, "SELECT attempts,last_error,next_attempt_at FROM outbox_events WHERE id=$1 AND published_at IS NULL", id).Scan(&attempts, &lastError, &next))
+	require.Equal(t, 1, attempts)
+	require.Equal(t, context.DeadlineExceeded.Error(), lastError)
+	require.True(t, next.Equal(now.Add(time.Hour)))
+	pending, err := events.Pending(ctx, 10)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	_, err = pool.Exec(ctx, "UPDATE outbox_events SET next_attempt_at=now() WHERE id=$1", id)
+	require.NoError(t, err)
 	first := outbox.New(cfg, events, tx, sender, retry, tel, logger, time.Now)
 	second := outbox.New(cfg, events, tx, sender, retry, tel, logger, time.Now)
 	start := make(chan struct{})
@@ -122,7 +155,7 @@ func TestOutboxTransactionAndParallelPublishers(t *testing.T) {
 	for err := range results {
 		require.NoError(t, err)
 	}
-	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM outbox_events WHERE id=$1 AND published_at IS NOT NULL", id).Scan(&count))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM outbox_events WHERE id=$1 AND published_at IS NOT NULL AND attempts=2 AND last_error IS NULL", id).Scan(&count))
 	require.Equal(t, 1, count)
 	offsets := kmsg.NewPtrListOffsetsRequest()
 	offsets.ReplicaID = -1

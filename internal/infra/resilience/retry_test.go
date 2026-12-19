@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -132,7 +134,19 @@ func TestRetryable(t *testing.T) {
 		name string
 		err  error
 		want bool
-	}{{"timeout", context.DeadlineExceeded, true}, {"cancelled", context.Canceled, false}, {"http 400", &httpStatusError{Code: 400}, false}, {"http 429", &httpStatusError{Code: 429}, true}, {"http 503", &httpStatusError{Code: 503}, true}, {"grpc unavailable", status.Error(codes.Unavailable, "down"), true}, {"grpc invalid", status.Error(codes.InvalidArgument, "bad"), false}, {"other", errors.New("bad config"), false}} {
+	}{
+		{"timeout", context.DeadlineExceeded, true},
+		{"cancelled", context.Canceled, false},
+		{"http 400", &httpStatusError{Code: 400}, false},
+		{"http 429", &httpStatusError{Code: 429}, true},
+		{"http 503", &httpStatusError{Code: 503}, true},
+		{"grpc unavailable", status.Error(codes.Unavailable, "down"), true},
+		{"grpc invalid", status.Error(codes.InvalidArgument, "bad"), false},
+		{"kafka timeout", kgo.ErrRecordTimeout, true},
+		{"kafka retries", kgo.ErrRecordRetries, true},
+		{"kafka invalid topic", kerr.InvalidTopicException, false},
+		{"other", errors.New("bad config"), false},
+	} {
 		t.Run(tt.name, func(t *testing.T) { require.Equal(t, tt.want, Retryable(tt.err)) })
 	}
 }

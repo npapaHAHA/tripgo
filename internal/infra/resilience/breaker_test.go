@@ -98,3 +98,22 @@ func TestConcurrentBreaker(t *testing.T) {
 	_, err := b.Acquire(ctx)
 	require.ErrorIs(t, err, ErrOpen)
 }
+
+func TestCanceledProbeDoesNotCloseBreaker(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	m := NewMockmetrics(gomock.NewController(t))
+	gomock.InOrder(
+		m.EXPECT().BreakerState(ctx, "open"),
+		m.EXPECT().BreakerState(ctx, "half-open"),
+	)
+	b := NewBreaker(BreakerConfig{Failures: 1, Successes: 1, OpenTimeout: time.Second}, m, func() time.Time { return now })
+	done, err := b.Acquire(ctx)
+	require.NoError(t, err)
+	done(status.Error(codes.Unavailable, "down"))
+	now = now.Add(time.Second)
+	probe, err := b.Acquire(ctx)
+	require.NoError(t, err)
+	probe(status.Error(codes.Canceled, "canceled"))
+	require.Equal(t, halfOpen, b.state)
+}

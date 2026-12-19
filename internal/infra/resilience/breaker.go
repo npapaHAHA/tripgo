@@ -66,10 +66,10 @@ func (b *Breaker) Acquire(ctx context.Context) (func(error), error) {
 			return
 		}
 		b.probe = false
-		if errors.Is(err, ErrLimited) || errors.Is(err, context.Canceled) {
-			return
-		}
-		if Retryable(err) {
+		if err != nil {
+			if !Retryable(err) {
+				return
+			}
 			b.failures++
 			if b.state == halfOpen || b.failures >= b.cfg.Failures {
 				b.transition(ctx, "open")
