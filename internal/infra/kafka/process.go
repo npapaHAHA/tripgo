@@ -29,27 +29,29 @@ type (
 		metrics   consumeMetrics
 		logger    *slog.Logger
 		tracer    trace.Tracer
-		dlqTopic  string
+		cfg       Config
 		now       func() time.Time
 	}
 )
 
-func NewProcessor(h commandHandler, w writer, c committer, m consumeMetrics, l *slog.Logger, t trace.Tracer, dlq string, now func() time.Time) *Processor {
-	return &Processor{handler: h, writer: w, committer: c, metrics: m, logger: l, tracer: t, dlqTopic: dlq, now: now}
+func NewProcessor(h commandHandler, w writer, c committer, m consumeMetrics, l *slog.Logger, t trace.Tracer, cfg Config, now func() time.Time) *Processor {
+	return &Processor{handler: h, writer: w, committer: c, metrics: m, logger: l, tracer: t, cfg: cfg, now: now}
 }
 
 func (c *Processor) Process(ctx context.Context, r *kgo.Record) error {
 	ctx = propagation.TraceContext{}.Extract(ctx, headers{r})
 	ctx, span := c.tracer.Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attribute.String("messaging.destination.name", r.Topic)))
 	defer span.End()
-	result, err := c.handler.Handle(ctx, r.Key, r.Value)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, c.cfg.QueryTimeout)
+	result, err := c.handler.Handle(queryCtx, r.Key, r.Value)
+	cancelQuery()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		span.RecordError(err)
 		c.logger.ErrorContext(ctx, "command processing failed", "error", err)
-		copyRecord := &kgo.Record{Topic: c.dlqTopic, Key: r.Key, Value: r.Value, Headers: append([]kgo.RecordHeader(nil), r.Headers...)}
+		copyRecord := &kgo.Record{Topic: c.cfg.DLQTopic, Key: r.Key, Value: r.Value, Headers: append([]kgo.RecordHeader(nil), r.Headers...)}
 		copyRecord.Headers = append(copyRecord.Headers,
 			kgo.RecordHeader{Key: "dlq.reason", Value: []byte("processing_failed")},
 			kgo.RecordHeader{Key: "dlq.error", Value: []byte(err.Error())},
@@ -58,12 +60,17 @@ func (c *Processor) Process(ctx context.Context, r *kgo.Record) error {
 			kgo.RecordHeader{Key: "dlq.original_offset", Value: []byte(strconv.FormatInt(r.Offset, 10))},
 			kgo.RecordHeader{Key: "dlq.occurred_at", Value: []byte(c.now().UTC().Format(time.RFC3339Nano))},
 		)
-		if err := c.writer.Send(ctx, copyRecord); err != nil {
+		publishCtx, cancelPublish := context.WithTimeout(ctx, c.cfg.Timeout)
+		publishErr := c.writer.Send(publishCtx, copyRecord)
+		cancelPublish()
+		if err := publishErr; err != nil {
 			return fmt.Errorf("publish DLQ: %w", err)
 		}
 		result = "dlq"
 	}
-	if err := c.committer.CommitRecords(ctx, r); err != nil {
+	commitCtx, cancelCommit := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancelCommit()
+	if err := c.committer.CommitRecords(commitCtx, r); err != nil {
 		return fmt.Errorf("commit command: %w", err)
 	}
 	c.metrics.CommandConsumed(ctx, result)

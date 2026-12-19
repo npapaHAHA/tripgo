@@ -14,6 +14,7 @@ type Config struct {
 	Brokers                        []string
 	Group, CommandsTopic, DLQTopic string
 	Timeout                        time.Duration
+	QueryTimeout                   time.Duration
 	Workers                        int
 }
 type handler interface {
@@ -22,6 +23,7 @@ type handler interface {
 type metrics interface {
 	CommandConsumed(context.Context, string)
 	ConsumerLag(int64)
+	PublishDuration(context.Context, string, time.Duration)
 }
 type Client struct {
 	producer, consumer *kgo.Client
@@ -52,6 +54,8 @@ func New(cfg Config, handler handler, metrics metrics, logger *slog.Logger, trac
 }
 
 func (c *Client) Send(ctx context.Context, r *kgo.Record) error {
+	start := time.Now()
+	defer func() { c.metrics.PublishDuration(ctx, r.Topic, time.Since(start)) }()
 	return c.producer.ProduceSync(ctx, r).FirstErr()
 }
 
@@ -86,9 +90,7 @@ func (c *Client) run(ctx context.Context) {
 						break
 					}
 					c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset))
-					processCtx, cancel := context.WithTimeout(c.workCtx, c.cfg.Timeout)
-					err := NewProcessor(c.handler, c, c.consumer, c.metrics, c.logger, c.tracer, c.cfg.DLQTopic, time.Now).Process(processCtx, r)
-					cancel()
+					err := NewProcessor(c.handler, c, c.consumer, c.metrics, c.logger, c.tracer, c.cfg, time.Now).Process(c.workCtx, r)
 					if err == nil {
 						c.setLag(p.Partition, max(0, p.HighWatermark-r.Offset-1))
 					}

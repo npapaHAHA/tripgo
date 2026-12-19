@@ -113,7 +113,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	createPositionUseCase := createposition.New(repository, tx, cfg.Database.QueryTimeout, logger, tel, app.positions, time.Now)
 	listPositionsUseCase := listpositions.New(repository, cfg.Database.QueryTimeout, logger)
 	commands := tripcommands.New(createUseCase, repository, tx)
-	app.broker, err = kafka.New(kafka.Config{Brokers: cfg.Messaging.Brokers, Group: cfg.Messaging.Group, CommandsTopic: cfg.Messaging.CommandsTopic, DLQTopic: cfg.Messaging.DLQTopic, Timeout: cfg.Messaging.Timeout, Workers: cfg.Messaging.Workers}, commands, tel, logger, tel.Tracer)
+	app.broker, err = kafka.New(kafka.Config{Brokers: cfg.Messaging.Brokers, Group: cfg.Messaging.Group, CommandsTopic: cfg.Messaging.CommandsTopic, DLQTopic: cfg.Messaging.DLQTopic, Timeout: cfg.Messaging.Timeout, QueryTimeout: cfg.Database.QueryTimeout, Workers: cfg.Messaging.Workers}, commands, tel, logger, tel.Tracer)
 	if err != nil {
 		return nil, err
 	}
