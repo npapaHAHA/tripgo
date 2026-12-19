@@ -32,7 +32,9 @@ import (
 	"github.com/npapaHAHA/tripgo/internal/infra/kafka"
 	"github.com/npapaHAHA/tripgo/internal/infra/postgres"
 	"github.com/npapaHAHA/tripgo/internal/infra/postgres/transaction"
+	"github.com/npapaHAHA/tripgo/internal/infra/resilience"
 	"github.com/npapaHAHA/tripgo/internal/infra/telemetry"
+	outboxrepo "github.com/npapaHAHA/tripgo/internal/repository/outbox"
 	triprepo "github.com/npapaHAHA/tripgo/internal/repository/trip"
 	createposition "github.com/npapaHAHA/tripgo/internal/usecase/position/create"
 	listpositions "github.com/npapaHAHA/tripgo/internal/usecase/position/list"
@@ -40,6 +42,7 @@ import (
 	"github.com/npapaHAHA/tripgo/internal/usecase/trip/create"
 	"github.com/npapaHAHA/tripgo/internal/usecase/trip/finish"
 	"github.com/npapaHAHA/tripgo/internal/usecase/trip/get"
+	outboxworker "github.com/npapaHAHA/tripgo/internal/worker/outbox"
 	"github.com/npapaHAHA/tripgo/internal/worker/positions"
 )
 
@@ -47,6 +50,7 @@ type Container struct {
 	Server        *http.Server
 	GRPC          *grpc.Server
 	broker        *kafka.Client
+	outbox        *outboxworker.Worker
 	subscriptions *watch.Hub
 	pool          *pgxpool.Pool
 	telemetry     *telemetry.Telemetry
@@ -96,8 +100,13 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	createUseCase := create.New(repository, tx, cfg.Database.QueryTimeout, logger, tel, uuid.New, time.Now)
 	getUseCase := get.New(repository, cfg.Database.QueryTimeout, logger)
 	finishUseCase := finish.New(repository, tx, cfg.Database.QueryTimeout, logger, tel, time.Now)
+	events := outboxrepo.New(app.pool)
+	finishUseCase = finish.WithOutbox(finishUseCase, events, uuid.New)
+	retry := resilience.NewRetry(cfg.Resilience.Retry, tel)
+	limiter := resilience.NewLimiter(cfg.Resilience.RPS, cfg.Resilience.Burst, tel, time.Now)
+	breaker := resilience.NewBreaker(cfg.Resilience.Breaker, tel, time.Now)
 	positionCfg := cfg.Positions
-	app.push, err = push.NewGRPC(cfg.Messaging.PushAddr, positionCfg.PushTimeout, logger, tel.TracerProvider, tel.Meter)
+	app.push, err = push.NewGRPC(cfg.Messaging.PushAddr, cfg.Resilience.AttemptTimeout, logger, tel.TracerProvider, tel.Meter)
 	if err != nil {
 		return nil, err
 	}
@@ -109,19 +118,19 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 		Workers:       positionCfg.Workers,
 		QueueSize:     positionCfg.QueueSize,
 		BatchSize:     positionCfg.BatchSize,
-	}, repository, app.push, tel, logger, tel.Tracer)
+	}, repository, push.WithResilience(app.push, retry, limiter, breaker, positionCfg.PushTimeout), tel, logger, tel.Tracer)
 	createPositionUseCase := createposition.New(repository, tx, cfg.Database.QueryTimeout, logger, tel, app.positions, time.Now)
 	listPositionsUseCase := listpositions.New(repository, cfg.Database.QueryTimeout, logger)
 	commands := tripcommands.New(createUseCase, repository, tx)
-	app.broker, err = kafka.New(kafka.Config{Brokers: cfg.Messaging.Brokers, Group: cfg.Messaging.Group, CommandsTopic: cfg.Messaging.CommandsTopic, DLQTopic: cfg.Messaging.DLQTopic, Timeout: cfg.Messaging.Timeout, QueryTimeout: cfg.Database.QueryTimeout, Workers: cfg.Messaging.Workers}, commands, tel, logger, tel.Tracer)
+	app.broker, err = kafka.New(kafka.Config{Brokers: cfg.Messaging.Brokers, Group: cfg.Messaging.Group, CommandsTopic: cfg.Messaging.CommandsTopic, DLQTopic: cfg.Messaging.DLQTopic, Timeout: cfg.Messaging.Timeout, QueryTimeout: cfg.Database.QueryTimeout, Workers: cfg.Messaging.Workers}, commands, tel, logger, tel.Tracer, retry)
 	if err != nil {
 		return nil, err
 	}
-	producer := kafka.NewProducer(app.broker, cfg.Messaging.EventsTopic, tel.Tracer, uuid.New, time.Now)
-	publishingFinish := finish.WithPublisher(finishUseCase, producer, tel, logger, cfg.Messaging.Timeout)
+	producer := kafka.NewOutboxPublisher(app.broker, cfg.Messaging.EventsTopic, tel.Tracer)
+	app.outbox = outboxworker.New(outboxworker.Config{Interval: cfg.Resilience.OutboxInterval, QueryTimeout: cfg.Database.QueryTimeout, PublishTimeout: cfg.Messaging.Timeout, BatchSize: cfg.Resilience.OutboxBatch}, events, tx, producer, retry, tel, logger, time.Now)
 	app.subscriptions = watch.New(cfg.Messaging.StreamBuffer)
 	notifyingPositions := watch.WithPositions(createPositionUseCase, app.subscriptions)
-	notifyingFinish := watch.WithFinish(publishingFinish, app.subscriptions)
+	notifyingFinish := watch.WithFinish(finishUseCase, app.subscriptions)
 	app.GRPC, err = grpcapi.New(grpcCreate.New(createUseCase), grpcGet.New(getUseCase), grpcFinish.New(notifyingFinish), grpcAdd.New(notifyingPositions), grpcList.New(listPositionsUseCase), grpcWatch.New(getUseCase, app.subscriptions), logger, tel.TracerProvider, tel.Meter)
 	if err != nil {
 		return nil, err
@@ -146,6 +155,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 func (c *Container) StartWorkers(ctx context.Context) {
 	c.positions.Start(ctx)
 	c.broker.Start(ctx)
+	c.outbox.Start(ctx)
 }
 
 func (c *Container) Close(ctx context.Context) error {
@@ -162,6 +172,9 @@ func (c *Container) Close(ctx context.Context) error {
 			c.GRPC.Stop()
 			<-done
 		}
+	}
+	if c.outbox != nil {
+		err = errors.Join(err, c.outbox.Shutdown(ctx))
 	}
 	if c.broker != nil {
 		err = errors.Join(err, c.broker.Shutdown(ctx))

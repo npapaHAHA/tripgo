@@ -18,6 +18,7 @@ const (
 
 func validEnv() map[string]string {
 	return map[string]string{
+		"PUSH_RETRY_MAX_ATTEMPTS": "3", "PUSH_BACKOFF_INITIAL": "100ms", "PUSH_BACKOFF_MAX": "2s", "PUSH_BACKOFF_MULTIPLIER": "2", "PUSH_BACKOFF_JITTER": "0.2", "PUSH_RATE_LIMIT_RPS": "20", "PUSH_RATE_LIMIT_BURST": "40", "PUSH_ATTEMPT_TIMEOUT": "250ms", "OUTBOX_POLL_INTERVAL": "1s", "OUTBOX_BATCH_SIZE": "100", "PUSH_BREAKER_FAILURE_THRESHOLD": "3", "PUSH_BREAKER_OPEN_TIMEOUT": "5s", "PUSH_BREAKER_SUCCESS_THRESHOLD": "2",
 		"POSITION_STREAM_BUFFER_SIZE": "16",
 		"GRPC_ADDR":                   ":9091", "PUSH_GRPC_ADDR": "localhost:9095", "BROKER_BROKERS": "localhost:19092", "TRIP_EVENTS_TOPIC": "trip.events.v1", "TRIP_COMMANDS_TOPIC": "trip.commands.v1", "TRIP_COMMANDS_DLQ_TOPIC": "trip.commands.v1.dlq", "CONSUMER_GROUP": "trip-service", "BROKER_REQUEST_TIMEOUT": "3s", "CONSUMER_WORKERS": "4",
 		"HTTP_ADDR":                   ":8080",
@@ -230,4 +231,16 @@ func TestLoadTelemetrySamplerRatio(t *testing.T) {
 		_, err := config.Load()
 		require.NoError(t, err)
 	})
+}
+
+func TestResilienceSettings(t *testing.T) {
+	for _, tt := range []struct{ name, value string }{{"PUSH_BACKOFF_JITTER", "1.1"}, {"PUSH_BACKOFF_MULTIPLIER", "0.5"}, {"PUSH_BACKOFF_MAX", "1ms"}, {"PUSH_RATE_LIMIT_RPS", "NaN"}, {"PUSH_RATE_LIMIT_BURST", "0"}, {"PUSH_ATTEMPT_TIMEOUT", "2s"}, {"PUSH_BREAKER_FAILURE_THRESHOLD", "0"}} {
+		t.Run(tt.name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(tt.name, tt.value)
+			_, err := config.Load()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.name)
+		})
+	}
 }

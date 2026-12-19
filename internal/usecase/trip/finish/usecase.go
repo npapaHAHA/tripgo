@@ -13,6 +13,8 @@ import (
 )
 
 type UseCase struct {
+	outbox     eventStore
+	newID      func() uuid.UUID
 	repository tripRepository
 	tx         txManager
 	timeout    time.Duration
@@ -51,6 +53,9 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) 
 			return fmt.Errorf("save trip status history: %w", err)
 		}
 
+		if err := u.saveEvent(txCtx, updated); err != nil {
+			return fmt.Errorf("save outbox event: %w", err)
+		}
 		result = updated
 
 		return nil

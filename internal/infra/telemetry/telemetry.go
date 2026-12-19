@@ -27,6 +27,7 @@ const scopeName = "github.com/npapaHAHA/tripgo"
 type Telemetry struct {
 	*positionMetrics
 	*eventMetrics
+	*resilienceMetrics
 	TracerProvider *sdktrace.TracerProvider
 	MeterProvider  *sdkmetric.MeterProvider
 	Tracer         trace.Tracer
@@ -108,17 +109,22 @@ func New(ctx context.Context, traceProvider *sdktrace.TracerProvider, meterProvi
 	created.Add(ctx, 0)
 	completed.Add(ctx, 0)
 
+	resilience, err := newResilienceMetrics(meter)
+	if err != nil {
+		return nil, err
+	}
 	return &Telemetry{
-		positionMetrics: positions,
-		eventMetrics:    events,
-		TracerProvider:  traceProvider,
-		MeterProvider:   meterProvider,
-		Tracer:          traceProvider.Tracer(scopeName),
-		Meter:           meter,
-		created:         created,
-		completed:       completed,
-		active:          active,
-		dbDuration:      dbDuration,
+		resilienceMetrics: resilience,
+		positionMetrics:   positions,
+		eventMetrics:      events,
+		TracerProvider:    traceProvider,
+		MeterProvider:     meterProvider,
+		Tracer:            traceProvider.Tracer(scopeName),
+		Meter:             meter,
+		created:           created,
+		completed:         completed,
+		active:            active,
+		dbDuration:        dbDuration,
 	}, nil
 }
 

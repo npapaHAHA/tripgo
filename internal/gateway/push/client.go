@@ -14,6 +14,8 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/npapaHAHA/tripgo/internal/infra/resilience"
 )
 
 type Client struct {
@@ -56,7 +58,7 @@ func New(baseURL string, timeout time.Duration, tracerProvider trace.TracerProvi
 
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
 	body, err := json.Marshal(request{
-		ID:          uuid.NewString(),
+		ID:          requestID(ctx),
 		RecipientID: driverID,
 		Kind:        "REQUEST_POSITION",
 		Data:        map[string]string{"trip_id": tripID.String()},
@@ -76,11 +78,28 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID
 	defer func() { _ = res.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 	if res.StatusCode != http.StatusAccepted {
-		return &StatusError{Code: res.StatusCode}
+		err := &StatusError{Code: res.StatusCode}
+		if res.StatusCode == http.StatusTooManyRequests {
+			if delay, ok := resilience.RetryAfter(res.Header.Get("Retry-After"), time.Now()); ok {
+				return &resilience.AfterError{Err: err, Delay: delay}
+			}
+		}
+		return err
 	}
 	return nil
 }
 
 func (c *Client) Close() {
 	c.transport.CloseIdleConnections()
+}
+
+func (e *StatusError) HTTPStatus() int { return e.Code }
+
+type requestIDKey struct{}
+
+func requestID(ctx context.Context) string {
+	if id, ok := ctx.Value(requestIDKey{}).(string); ok {
+		return id
+	}
+	return uuid.NewString()
 }

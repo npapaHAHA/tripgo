@@ -26,6 +26,7 @@ import (
 	"github.com/npapaHAHA/tripgo/internal/consumer/tripcommands"
 	"github.com/npapaHAHA/tripgo/internal/infra/kafka"
 	"github.com/npapaHAHA/tripgo/internal/infra/postgres/transaction"
+	"github.com/npapaHAHA/tripgo/internal/infra/resilience"
 	repository "github.com/npapaHAHA/tripgo/internal/repository/trip"
 	"github.com/npapaHAHA/tripgo/internal/usecase/trip/create"
 )
@@ -34,6 +35,9 @@ type integrationMetrics struct{ results chan string }
 
 func (m integrationMetrics) CommandConsumed(_ context.Context, result string)     { m.results <- result }
 func (integrationMetrics) PublishDuration(context.Context, string, time.Duration) {}
+func (integrationMetrics) Retry(context.Context, string, string)                  {}
+func (integrationMetrics) Limit(context.Context, string, string)                  {}
+func (integrationMetrics) BreakerState(context.Context, string)                   {}
 func (integrationMetrics) ConsumerLag(int64)                                      {}
 func (integrationMetrics) TripCreated(context.Context)                            {}
 
@@ -84,7 +88,7 @@ func TestCommandThroughBroker(t *testing.T) {
 		_, _ = request.RequestWith(cleanup, admin)
 	}()
 	cfg := kafka.Config{Brokers: brokers, Group: group, CommandsTopic: commandTopic, DLQTopic: dlqTopic, Timeout: 5 * time.Second, QueryTimeout: 3 * time.Second, Workers: 2}
-	client, err := kafka.New(cfg, tripcommands.New(createUC, repo, tx), stats, logger, provider.Tracer("test"))
+	client, err := kafka.New(cfg, tripcommands.New(createUC, repo, tx), stats, logger, provider.Tracer("test"), resilience.NewRetry(resilience.RetryConfig{MaxAttempts: 1}, stats))
 	require.NoError(t, err)
 	client.Start(ctx)
 	defer func() {

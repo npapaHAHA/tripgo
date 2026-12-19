@@ -8,6 +8,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/npapaHAHA/tripgo/internal/infra/resilience"
 )
 
 type Config struct {
@@ -28,6 +30,7 @@ type metrics interface {
 type Client struct {
 	producer, consumer *kgo.Client
 	cfg                Config
+	retry              *resilience.Retry
 	handler            handler
 	metrics            metrics
 	logger             *slog.Logger
@@ -40,7 +43,7 @@ type Client struct {
 	lag                map[int32]int64
 }
 
-func New(cfg Config, handler handler, metrics metrics, logger *slog.Logger, tracer trace.Tracer) (*Client, error) {
+func New(cfg Config, handler handler, metrics metrics, logger *slog.Logger, tracer trace.Tracer, retry *resilience.Retry) (*Client, error) {
 	producer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.DisableIdempotentWrite(), kgo.RecordRetries(0), kgo.ProduceRequestTimeout(cfg.Timeout))
 	if err != nil {
 		return nil, err
@@ -50,13 +53,15 @@ func New(cfg Config, handler handler, metrics metrics, logger *slog.Logger, trac
 		producer.Close()
 		return nil, err
 	}
-	return &Client{producer: producer, consumer: consumer, cfg: cfg, handler: handler, metrics: metrics, logger: logger, tracer: tracer, done: make(chan struct{}), lag: make(map[int32]int64)}, nil
+	return &Client{producer: producer, consumer: consumer, cfg: cfg, retry: retry, handler: handler, metrics: metrics, logger: logger, tracer: tracer, done: make(chan struct{}), lag: make(map[int32]int64)}, nil
 }
 
 func (c *Client) Send(ctx context.Context, r *kgo.Record) error {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
 	start := time.Now()
 	defer func() { c.metrics.PublishDuration(ctx, r.Topic, time.Since(start)) }()
-	return c.producer.ProduceSync(ctx, r).FirstErr()
+	return c.retry.Do(ctx, "kafka", func(ctx context.Context) error { return c.producer.ProduceSync(ctx, r).FirstErr() })
 }
 
 func (c *Client) Start(ctx context.Context) {

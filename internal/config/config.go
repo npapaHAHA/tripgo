@@ -11,6 +11,7 @@ import (
 )
 
 type Config struct {
+	Resilience      ResilienceConfig
 	Messaging       MessagingConfig
 	HTTP            HTTPConfig
 	LogLevel        slog.Level
@@ -69,7 +70,15 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	resilience, err := loadResilience()
+	if err != nil {
+		return Config{}, err
+	}
+	if resilience.AttemptTimeout > positionConfig.PushTimeout {
+		return Config{}, fmt.Errorf("PUSH_ATTEMPT_TIMEOUT must not exceed PUSH_REQUEST_TIMEOUT")
+	}
 	return Config{
+		Resilience:      resilience,
 		Messaging:       messaging,
 		HTTP:            httpConfig,
 		Database:        databaseConfig,

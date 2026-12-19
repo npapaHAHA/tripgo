@@ -15,6 +15,7 @@ import (
 	time "time"
 
 	uuid "github.com/google/uuid"
+	event "github.com/npapaHAHA/tripgo/internal/domain/event"
 	trip "github.com/npapaHAHA/tripgo/internal/domain/trip"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -159,4 +160,42 @@ func (m *Mockmetrics) TripCompleted(ctx context.Context) {
 func (mr *MockmetricsMockRecorder) TripCompleted(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TripCompleted", reflect.TypeOf((*Mockmetrics)(nil).TripCompleted), ctx)
+}
+
+// MockeventStore is a mock of eventStore interface.
+type MockeventStore struct {
+	ctrl     *gomock.Controller
+	recorder *MockeventStoreMockRecorder
+	isgomock struct{}
+}
+
+// MockeventStoreMockRecorder is the mock recorder for MockeventStore.
+type MockeventStoreMockRecorder struct {
+	mock *MockeventStore
+}
+
+// NewMockeventStore creates a new mock instance.
+func NewMockeventStore(ctrl *gomock.Controller) *MockeventStore {
+	mock := &MockeventStore{ctrl: ctrl}
+	mock.recorder = &MockeventStoreMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockeventStore) EXPECT() *MockeventStoreMockRecorder {
+	return m.recorder
+}
+
+// Save mocks base method.
+func (m *MockeventStore) Save(arg0 context.Context, arg1 event.Outbox) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Save", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Save indicates an expected call of Save.
+func (mr *MockeventStoreMockRecorder) Save(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Save", reflect.TypeOf((*MockeventStore)(nil).Save), arg0, arg1)
 }

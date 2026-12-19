@@ -1,8 +1,20 @@
 # Trip Service
 
+## Устойчивость
+
+Push и Kafka используют общий retry с backoff и jitter. Повторяются таймауты, сетевые ошибки, HTTP 429/5xx и gRPC UNAVAILABLE/RESOURCE_EXHAUSTED/DEADLINE_EXCEEDED. Ошибки запроса не повторяются. Учитываются Retry-After и RetryInfo. Паузы и попытки укладываются в общий бюджет задачи. Настройки — PUSH_RETRY_MAX_ATTEMPTS, PUSH_BACKOFF_*, PUSH_REQUEST_TIMEOUT и PUSH_ATTEMPT_TIMEOUT в .env.example.
+
+Token bucket общий для воркеров, токен нужен на каждую попытку. Без токена сразу возвращаем ошибку, чтобы освободить воркер. Лимиты задают PUSH_RATE_LIMIT_RPS/BURST. Circuit breaker настроен через PUSH_BREAKER_*: после ошибок открывается, после паузы пропускает одну пробу за раз и закрывается после успешных проб. Метрики — tripgo.retry.attempts, tripgo.ratelimit.decisions и tripgo.circuitbreaker.state/transitions.
+
+## Outbox — вариант A
+
+Завершение поездки и событие сохраняются одной транзакцией. Publisher читает пачки с FOR UPDATE SKIP LOCKED, отправляет в Kafka и отмечает published_at. При ошибке сохраняет attempts, last_error и next_attempt_at с backoff. Порядок событий поездки сохраняется. После сбоя между отправкой и commit возможен дубль с прежним event_id.
+
+Настройки — OUTBOX_POLL_INTERVAL и OUTBOX_BATCH_SIZE. Метрики — tripgo.outbox.pending/published/age. Трейс сохраняется между запросом и фоновой публикацией.
+
 ## gRPC и сообщения
 
-Профиль четвёртой лабы поднимает PostgreSQL, Push Service, Redpanda и телеметрию. Адреса берутся из `.env`. Команда `tripgoctl connect` показывает адреса окружения.
+Профиль пятой лабы поднимает PostgreSQL, Push Service, Redpanda и телеметрию. Адреса берутся из `.env`. Команда `tripgoctl connect` показывает адреса окружения.
 
 HTTP и gRPC вызывают одни сценарии. В gRPC доступны `CreateTrip`, `GetTrip`, `FinishTrip`, `AddPosition`, `ListPositions` и подписка `WatchTripPositions`. При подписке приходят новые координаты. После завершения поездки поток закрывается. У каждого клиента свой буфер, медленный клиент отключается при переполнении.
 
@@ -31,19 +43,19 @@ Push Service вызывается по gRPC через одно переиспо
 | `trip.commands.v1` | `driver_id` | Команда создания поездки |
 | `trip.commands.v1.dlq` | Исходный ключ | Необработанная команда |
 
-Событие публикуется после успешного завершения поездки. В заголовках есть `event_type`, `event_id`, `content-type`. Идентификатор события совпадает с полем в JSON. Если брокер недоступен, поездка остаётся завершённой, клиент получает успешный ответ. Событие может потеряться между commit в БД и публикацией или при ошибке брокера. Повторной отправки и outbox в этой лабе нет.
+Событие о завершении отправляется через outbox. В заголовках есть `event_type`, `event_id`, `content-type`. Идентификатор события совпадает с полем в JSON и сохраняется при повторной отправке. При недоступном брокере HTTP и gRPC возвращают завершённую поездку, а событие ждёт отправки в БД.
 
 Consumer вручную коммитит оффсет после обработки. Разные партиции обрабатываются независимо, внутри партиции сохраняется порядок. Перед созданием поездки проверяется `command_id`. Транзакционная блокировка по этому ID защищает от одновременных дублей. Поездка и запись в `processed_commands` сохраняются в одной транзакции. При повторе возвращается `duplicate`.
 
 Если обработка завершилась ошибкой, исходное сообщение отправляется в DLQ. К нему добавляются `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`. Только после успешной отправки коммитится оффсет. При недоступной DLQ оффсет остаётся прежним.
 
-Контекст трассировки передаётся через gRPC metadata и Kafka headers в формате W3C TraceContext. В Jaeger можно проследить публикацию, обработку команды и запросы в базу. Метрики четвёртой лабы — `rpc.server.duration`, `rpc.client.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
+Контекст трассировки передаётся через gRPC metadata и Kafka headers в формате W3C TraceContext. В Jaeger можно проследить публикацию, обработку команды и запросы в базу. Метрики четвёртой лабы — `rpc.server.duration`, `rpc.client.duration`, `messaging.publish.duration`, `tripgo.events.published`, `tripgo.commands.consumed`, `tripgo.consumer.lag`.
 
-Новые настройки находятся в `.env.example`. `GRPC_ADDR` задаёт адрес сервера, `PUSH_GRPC_ADDR` — Push Service, `BROKER_BROKERS` — брокер. Топики задают `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC`, группу — `CONSUMER_GROUP`. `BROKER_REQUEST_TIMEOUT` ограничивает обработку сообщения и публикацию, `CONSUMER_WORKERS` — параллелизм партиций, `POSITION_STREAM_BUFFER_SIZE` — буфер подписчика.
+Новые настройки находятся в `.env.example`. `GRPC_ADDR` задаёт адрес сервера, `PUSH_GRPC_ADDR` — Push Service, `BROKER_BROKERS` — брокер. Топики задают `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC`, группу — `CONSUMER_GROUP`. `DATABASE_QUERY_TIMEOUT` ограничивает обработку команды в БД. Для DLQ и коммита оффсета отдельно действует `BROKER_REQUEST_TIMEOUT`. Он же ограничивает публикацию, `CONSUMER_WORKERS` — параллелизм партиций, `POSITION_STREAM_BUFFER_SIZE` — буфер подписчика.
 
 Скриншот сообщения с ошибкой находится в [docs/screenshots/lab04-dlq.png](docs/screenshots/lab04-dlq.png).
 
-Для генерации нужен `protoc`. Версии Go-плагинов закреплены в `go.mod`, `make generate` собирает их в `bin/` и обновляет protobuf и моки. `make test-integration` проверяет создание поездки командой через настоящий брокер, повторную доставку и DLQ.
+Для генерации нужен `protoc`. Версии Go-плагинов закреплены в `go.mod`, `make generate` собирает их в `bin/` и обновляет protobuf и моки. `make test-integration` проверяет создание поездки командой через настоящий брокер, повторную доставку, DLQ, атомарность outbox и параллельные publisher.
 
 Сервис создаёт и завершает поездки, принимает координаты и возвращает весь маршрут. Если водитель давно не присылал координаты, сервис запрашивает их через Push Service. Контракт HTTP API находится в `contracts/openapi/trip-service.openapi.yaml`.
 

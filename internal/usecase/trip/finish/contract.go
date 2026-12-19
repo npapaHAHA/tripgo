@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/npapaHAHA/tripgo/internal/domain/event"
 	"github.com/npapaHAHA/tripgo/internal/domain/trip"
 )
 
@@ -23,4 +24,8 @@ type txManager interface {
 
 type metrics interface {
 	TripCompleted(ctx context.Context)
+}
+
+type eventStore interface {
+	Save(context.Context, event.Outbox) error
 }

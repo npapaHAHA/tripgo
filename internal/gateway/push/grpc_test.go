@@ -2,6 +2,7 @@ package push_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -17,10 +18,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/npapaHAHA/tripgo/internal/gateway/push"
 	pb "github.com/npapaHAHA/tripgo/internal/generated/push/v1"
+	"github.com/npapaHAHA/tripgo/internal/infra/resilience"
 )
 
 type pushServer struct {
@@ -37,6 +40,11 @@ func (s *pushServer) SendPush(ctx context.Context, r *pb.SendPushRequest) (*pb.S
 		<-ctx.Done()
 		return nil, status.Error(codes.DeadlineExceeded, "timeout")
 	}
+	if s.code == codes.ResourceExhausted {
+		if err := grpc.SetHeader(ctx, metadata.Pairs("retry-after", "2")); err != nil {
+			return nil, err
+		}
+	}
 	if s.code != codes.OK {
 		return nil, status.Error(s.code, "push failed")
 	}
@@ -44,7 +52,7 @@ func (s *pushServer) SendPush(ctx context.Context, r *pb.SendPushRequest) (*pb.S
 }
 
 func TestGRPCPush(t *testing.T) {
-	for _, code := range []codes.Code{codes.OK, codes.Unavailable, codes.DeadlineExceeded} {
+	for _, code := range []codes.Code{codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
 		t.Run(code.String(), func(t *testing.T) {
 			provider := sdktrace.NewTracerProvider()
 			defer func() { require.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) }()
@@ -64,6 +72,11 @@ func TestGRPCPush(t *testing.T) {
 			id := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 			err = client.RequestPosition(ctx, id, id)
 			require.Equal(t, code, status.Code(err))
+			if code == codes.ResourceExhausted {
+				var after *resilience.AfterError
+				require.True(t, errors.As(err, &after))
+				require.Equal(t, 2*time.Second, after.Delay)
+			}
 			select {
 			case request := <-endpoint.requests:
 				_, err := uuid.Parse(request.RequestId)
